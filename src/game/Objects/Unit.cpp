@@ -698,8 +698,16 @@ uint32 Unit::DealDamage(Unit* pVictim, uint32 damage, CleanDamage const* cleanDa
         if (pVictim == this)
             return false;
 
-        if (spell && spell->IsTriggeredByProc())
-            return false;
+        if (spell)
+        {
+            if (spell->IsTriggeredByProc())
+                return false;
+
+            // Baron Rivendare's Unholy Aura should not put players in combat.
+            if (spellProto && spellProto->IsAreaOfEffectSpell() && spell->IsTriggeredByPermanentAura() &&
+                !IsCharmerOrOwnerPlayerOrPlayerItself() && pVictim->IsCharmerOrOwnerPlayerOrPlayerItself())
+                return false;
+        }
 
         if (spellProto && spellProto->HasAura(SPELL_AURA_DAMAGE_SHIELD))
             return false;
@@ -2338,14 +2346,21 @@ void Unit::SendMeleeAttackStart(Unit const* pVictim) const
     SendObjectMessageToSet(std::move(packet), true);
 }
 
-void Unit::SendMeleeAttackStop(Unit const* pVictim) const
+std::unique_ptr<ServerPacket const> Unit::BuildMeleeAttackStopPacket(ObjectGuid victimGuid) const
 {
     auto packet = std::make_unique<WorldPackets::Combat::AttackStop>();
     packet->attackerGuid = GetObjectGuid();
-    if (pVictim)
-        packet->victimGuid = pVictim->GetObjectGuid();
-    packet->isDead = GetHealth() == 0;
-    SendObjectMessageToSet(std::move(packet), true);
+    if (!victimGuid.IsEmpty())
+    {
+        packet->victimGuid = victimGuid;
+        packet->isDead = GetHealth() == 0; // the client uses it only with a victim
+    }
+    return std::move(packet);
+}
+
+void Unit::SendMeleeAttackStop(Unit const* pVictim) const
+{
+    SendObjectMessageToSet(BuildMeleeAttackStopPacket(pVictim ? pVictim->GetObjectGuid() : ObjectGuid()), true);
 }
 
 bool Unit::IsSpellPartiallyBlocked(SpellCaster const* pCaster, SpellEntry const* spellEntry, WeaponAttackType attackType) const
@@ -3646,6 +3661,19 @@ void Unit::RemoveAurasDueToSpellByCancel(uint32 spellId)
         RemoveSpellAuraHolder(iter->second, AURA_REMOVE_BY_CANCEL);
         spair = GetSpellAuraHolderBounds(spellId);
         iter = spair.first;
+    }
+}
+
+void Unit::RemoveSingleAuraDueToSpellByCancel(uint32 spellId, Unit const* user)
+{
+    SpellAuraHolderBounds spair = GetSpellAuraHolderBounds(spellId);
+    for (SpellAuraHolderMap::iterator iter = spair.first; iter != spair.second; ++iter)
+    {
+        if (iter->second->IsManuallyCancelableBy(user))
+        {
+            RemoveSpellAuraHolder(iter->second, AURA_REMOVE_BY_CANCEL);
+            return;
+        }
     }
 }
 
@@ -5050,12 +5078,13 @@ Pet* Unit::FindGuardianWithEntry(uint32 entry)
     return nullptr;
 }
 
-uint32 Unit::GetGuardianCountWithEntry(uint32 entry)
+uint32 Unit::GetGuardianCountWithEntry(uint32 entry, uint32 createdBySpell)
 {
     uint32 result = 0;
     for (const auto& itr : m_guardianPets)
         if (Pet* pet = GetMap()->GetPet(itr))
-            if (pet->GetEntry() == entry && pet->IsAlive())
+            if (pet->GetEntry() == entry && pet->IsAlive() &&
+               (!createdBySpell || createdBySpell == pet->GetUInt32Value(UNIT_CREATED_BY_SPELL)))
                 result++;
 
     return result;
@@ -7293,14 +7322,6 @@ void Unit::SetHoverReal(bool apply)
         RemoveUnitMovementFlag(MOVEFLAG_HOVER);
 }
 
-void Unit::SetLevitate(bool enable)
-{
-    if (enable)
-        m_movementInfo.AddMovementFlag(MOVEFLAG_LEVITATING);
-    else
-        m_movementInfo.RemoveMovementFlag(MOVEFLAG_LEVITATING);
-}
-
 void Unit::SetFly(bool enable)
 {
     if (enable)
@@ -8337,7 +8358,7 @@ void Unit::ClearCharmInfo()
 
 CharmInfo::CharmInfo(Unit* unit)
     : m_unit(unit), m_originalFactionTemplate(nullptr), m_commandState(COMMAND_FOLLOW), m_reactState(REACT_PASSIVE), m_petNumber(0),
-      m_isCommandAttack(false), m_isCommandFollow(false), m_isAtStay(false), m_isFollowing(false), m_isReturning(false),
+      m_isEnabled(true), m_isCommandAttack(false), m_isCommandFollow(false), m_isAtStay(false), m_isFollowing(false), m_isReturning(false),
       m_stayX(0.0f), m_stayY(0.0f), m_stayZ(0.0f)
 {
     for (auto& itr : m_charmSpells)
@@ -8567,6 +8588,31 @@ void CharmInfo::SetSpellAutocast(uint32 spellId, bool state)
             break;
         }
     }
+}
+
+void CharmInfo::SetEnabled(bool on, bool sendToClient)
+{
+#if SUPPORTED_CLIENT_BUILD > CLIENT_BUILD_1_5_1
+    m_isEnabled = on;
+    if (sendToClient)
+    {
+        Player* owner = m_unit->GetCharmerOrOwnerPlayer();
+        if (!owner)
+            return;
+
+        auto packet = std::make_unique<WorldPackets::Pet::PetMode>();
+        packet->petGuid = m_unit->GetObjectGuid();
+        packet->reactState = GetReactState();
+        packet->commandState = GetCommandState();
+        packet->enabledFlags = m_isEnabled ? 0x0 : 0x8;
+        owner->GetSession()->SendPacket(std::move(packet));
+    }
+#endif
+}
+
+bool CharmInfo::IsEnabled() const
+{
+    return m_isEnabled;
 }
 
 void CharmInfo::SetIsCommandAttack(bool val)
@@ -9040,7 +9086,7 @@ void Unit::SendPetCastFail(uint32 spellId, SpellCastResult msg)
 
 void Unit::SendPetActionFeedback(uint8 msg)
 {
-    if (Player* pOwner = GetOwnerPlayer())
+    if (Player* pOwner = ::ToPlayer(GetCharmerOrOwner()))
     {
         auto packet = std::make_unique<WorldPackets::Pet::PetActionFeedback>();
         packet->message = msg;

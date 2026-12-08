@@ -137,7 +137,7 @@ void WorldSession::HandlePetitionBuyOpcode(WorldPackets::Petition::PetitionBuy c
 void WorldSession::HandlePetitionShowSignOpcode(WorldPackets::Petition::PetitionShowSignatures const& packet)
 {
     // if guild petition and has guild => error, return;
-    if (_player->GetGuildId())
+    if (_player->GetGuildId() || _player->IsDead() || _player->IsCharmed())
         return;
 
     Item *charter = _player->GetItemByGuid(packet.itemGuid);
@@ -179,8 +179,8 @@ void WorldSession::HandlePetitionQueryOpcode(WorldPackets::Petition::QueryPetiti
     response->ownerGuid = ObjectGuid(petition->GetOwnerGuid());
     response->name = petition->GetName();
     response->flags = 1;
-    response->minSignatures = 9;
-    response->maxSignatures = 9;
+    response->minSignatures = sWorld.getConfig(CONFIG_UINT32_MIN_PETITION_SIGNS);
+    response->maxSignatures = 9; // client hard limit, stays 9
     SendPacket(std::move(response));
 }
 
@@ -339,11 +339,20 @@ void WorldSession::HandlePetitionDeclineOpcode(WorldPackets::Petition::PetitionD
 
 void WorldSession::HandleOfferPetitionOpcode(WorldPackets::Petition::OfferPetition const& packet)
 {
+    if (_player->IsDead() || _player->IsCharmed())
+        return;
+
     Player* player = ObjectAccessor::FindPlayer(packet.playerGuid);
     if (!player)
         return;
 
     if (!sWorld.getConfig(CONFIG_BOOL_ALLOW_TWO_SIDE_INTERACTION_GUILD) && GetPlayer()->GetTeam() != player->GetTeam())
+    {
+        SendGuildCommandResult(GUILD_CREATE_S, "", ERR_GUILD_NOT_ALLIED);
+        return;
+    }
+
+    if (player->IsCharmed())
     {
         SendGuildCommandResult(GUILD_CREATE_S, "", ERR_GUILD_NOT_ALLIED);
         return;
@@ -399,6 +408,9 @@ void WorldSession::HandleOfferPetitionOpcode(WorldPackets::Petition::OfferPetiti
 
 void WorldSession::HandleTurnInPetitionOpcode(WorldPackets::Petition::TurnInPetition const& packet)
 {
+    if (_player->IsDead() || _player->IsCharmed())
+        return;
+
     Item *charter = _player->GetItemByGuid(packet.itemGuid);
     if (!charter)
         return;
